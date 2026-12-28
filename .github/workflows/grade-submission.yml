@@ -1,0 +1,161 @@
+name: SpaceEggz Tier 2 Blind Grade (v2.0.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dispatch_id:
+        description: "Canonical UUIDv4 dispatch identifier issued by spaceeggz.com"
+        required: true
+        type: string
+      candidate_repo:
+        description: "Public GitHub repository in owner/repo format"
+        required: true
+        type: string
+      candidate_sha:
+        description: "Pinned 40-character lowercase hex commit SHA"
+        required: true
+        type: string
+
+# Global fail-closed default: zero permissions unless explicitly granted per job.
+permissions: {}
+
+jobs:
+  grade:
+    name: Grade Candidate (Zero OIDC / Zero Repo Write)
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout auditable grader harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate dispatch inputs (fail-closed)
+        env:
+          INPUT_DISPATCH_ID: ${{ inputs.dispatch_id }}
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.validate_inputs
+
+      - name: Fetch and verify pinned private fixture pack
+        env:
+          FIXTURES_READ_TOKEN: ${{ secrets.FIXTURES_READ_TOKEN }}
+          FIXTURES_LOCK_PATH: ./fixtures.lock.json
+          FIXTURES_DEST_DIR: /tmp/fixtures
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.fetch_fixtures
+
+      - name: Shallow-clone public candidate at pinned commit SHA
+        env:
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf ./candidate
+          git init ./candidate
+          git -C ./candidate remote add origin "https://github.com/${INPUT_CANDIDATE_REPO}.git"
+          git -C ./candidate fetch --depth=1 origin "${INPUT_CANDIDATE_SHA}"
+          git -C ./candidate checkout --detach FETCH_HEAD
+
+      - name: Execute sandboxed blind grade
+        env:
+          INPUT_DISPATCH_ID: ${{ inputs.dispatch_id }}
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_DIR: ./candidate
+          FIXTURES_DEST_DIR: /tmp/fixtures
+          FIXTURES_LOCK_PATH: ./fixtures.lock.json
+          VERDICT_RAW_PATH: ./out/blind_grade_verdict.raw.json
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.runner
+
+      - name: Shred held-out fixtures (always)
+        if: always()
+        run: |
+          if [ -d /tmp/fixtures ]; then
+            find /tmp/fixtures -type f -exec shred -u {} +
+            rm -rf /tmp/fixtures
+          fi
+
+      - name: Upload redacted raw verdict artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blind-grade-verdict
+          path: ./out/blind_grade_verdict.raw.json
+          retention-days: 7
+          if-no-files-found: error
+
+  attest-and-callback:
+    name: Keyless OIDC Cosign Attestation & Callback (No Candidate Code)
+    needs: [grade]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Checkout auditable grader harness (never candidate code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validator dependency
+        run: |
+          python3 -m pip install --no-cache-dir "jsonschema==4.23.0"
+
+      - name: Download raw verdict artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: blind-grade-verdict
+          path: ./out
+
+      - name: Bind authoritative GitHub metadata & validate v2 schema
+        env:
+          VERDICT_RAW_PATH: ./out/blind_grade_verdict.raw.json
+          VERDICT_FINAL_PATH: ./out/blind_grade_verdict.final.json
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.finalize_verdict
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign finalized verdict with keyless GitHub OIDC
+        run: |
+          cosign sign-blob --yes \
+            --bundle ./out/blind_grade_verdict.sigstore.json \
+            ./out/blind_grade_verdict.final.json
+
+      - name: Upload Tier 2 attestation bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tier2-attestation-bundle
+          path: |
+            ./out/blind_grade_verdict.final.json
+            ./out/blind_grade_verdict.sigstore.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Post HMAC-SHA256 authenticated attestation callback
+        env:
+          VERDICT_FINAL_PATH: ./out/blind_grade_verdict.final.json
+          SIGSTORE_BUNDLE_PATH: ./out/blind_grade_verdict.sigstore.json
+          SPACEEGGZ_CALLBACK_HMAC_KEY: ${{ secrets.SPACEEGGZ_CALLBACK_HMAC_KEY }}
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.post_callback
