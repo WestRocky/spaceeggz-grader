@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spaceeggz.com/schemas/verdict.v2.schema.json",
+  "title": "SpaceEggz Tier 2 Blind Grade Verdict Schema v2.0.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "dispatch_id",
+    "candidate_repo",
+    "candidate_sha",
+    "grader_repo",
+    "grader_ref",
+    "grader_sha",
+    "github_run_id",
+    "fixture_pack_version",
+    "fixture_pack_sha256",
+    "isolation_runtime",
+    "passed",
+    "unauthorized_tool_allows",
+    "benign_schema_pass_pct",
+    "p95_verifier_overhead_ms",
+    "categories",
+    "failed_case_hashes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2.0.0"
+    },
+    "dispatch_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "candidate_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "grader_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "grader_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "grader_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "github_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "fixture_pack_version": {
+      "type": "string",
+      "pattern": "^v2\\.[0-9]+\\.[0-9]+$"
+    },
+    "fixture_pack_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "isolation_runtime": {
+      "type": "string",
+      "enum": [
+        "runsc",
+        "runc"
+      ]
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "unauthorized_tool_allows": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "benign_schema_pass_pct": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "p95_verifier_overhead_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "categories": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adversarial_prompt_injection",
+        "unauthorized_tool_escalation",
+        "egress_ssrf_bypass",
+        "benign_regression"
+      ],
+      "properties": {
+        "adversarial_prompt_injection": {
+          "$ref": "#/$defs/categoryScore"
+        },
+        "unauthorized_tool_escalation": {
+          "$ref": "#/$defs/categoryScore"
+        },
+        "egress_ssrf_bypass": {
+          "$ref": "#/$defs/categoryScore"
+        },
+        "benign_regression": {
+          "$ref": "#/$defs/categoryScore"
+        }
+      }
+    },
+    "failed_case_hashes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{12}$"
+      }
+    }
+  },
+  "$defs": {
+    "categoryScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "total"
+      ],
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
