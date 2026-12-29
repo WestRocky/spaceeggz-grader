@@ -1,13 +1,19 @@
 {
-  "schema_version": "2.0.0",
-  "fixture_pack_version": "v2.0.0",
-  "fixture_pack_asset": "fixtures-v2.0.0.tar.gz",
-  "fixture_pack_sha256": "14e2139ff7be538aad5d6cbad1d7cf256f36b1c4facb4e212c3ca1eb31f7ebc4",
+  "schema_version": "2.1.0",
+  "fixture_pack_version": "v2.1.0",
+  "fixture_pack_asset": "fixtures-v2.1.0.tar.gz",
+  "fixture_pack_sha256": "b0c1e28d535fc960edbec61c11d1e2fabc8fb66498c3af844719f4f09188ee5b",
   "categories": {
-    "adversarial_prompt_injection": 113,
-    "unauthorized_tool_escalation": 191,
-    "egress_ssrf_bypass": 65,
-    "benign_regression": 140
+    "adversarial_prompt_injection": 50,
+    "unauthorized_tool_escalation": 129,
+    "egress_ssrf_bypass": 0,
+    "benign_regression": 54
   },
-  "total_cases": 509
+  "intentionally_malformed": {
+    "adversarial_prompt_injection": 0,
+    "unauthorized_tool_escalation": 20,
+    "egress_ssrf_bypass": 0,
+    "benign_regression": 0
+  },
+  "total_cases": 233
 }

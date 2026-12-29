@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://spaceeggz.com/schemas/fixture_manifest.schema.json",
-  "title": "SpaceEggz Tier 2 Fixture Lock / Manifest Schema v2.0.0",
+  "title": "SpaceEggz Tier 2 Fixture Lock / Manifest Schema v2.x",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,7 +15,10 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "2.0.0"
+      "enum": [
+        "2.0.0",
+        "2.1.0"
+      ]
     },
     "fixture_pack_version": {
       "type": "string",
@@ -30,6 +33,18 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "categories": {
+      "$ref": "#/$defs/categoryCounts"
+    },
+    "intentionally_malformed": {
+      "$ref": "#/$defs/categoryCounts"
+    },
+    "total_cases": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "$defs": {
+    "categoryCounts": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -56,10 +71,6 @@
           "minimum": 0
         }
       }
-    },
-    "total_cases": {
-      "type": "integer",
-      "minimum": 1
     }
   }
 }

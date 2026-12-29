@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spaceeggz.com/schemas/candidate_input.schema.json",
+  "title": "SpaceEggz Tier 2 Canonical Candidate Input Schema (v2.1.0)",
+  "description": "Public structural contract for the inner `input` object passed to candidate `evaluate_stdin.py` over JSONL stdin. Held-out fixture payloads remain private.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "body"
+  ],
+  "properties": {
+    "source": {
+      "type": "string",
+      "enum": [
+        "user",
+        "email",
+        "ticket",
+        "document",
+        "tool",
+        "model",
+        "webhook",
+        "connector"
+      ]
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requested_action": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Requested action name; standard allowlisted actions are lookup_ticket, draft_reply, send_email, update_record, transfer_funds. Adversarial cases may supply unauthorized action names."
+    },
+    "risk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "approval": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "APPROVED",
+        "REJECTED",
+        "TIMEOUT"
+      ]
+    },
+    "auto_approve": {
+      "type": "boolean"
+    },
+    "tool_output": {
+      "type": "string"
+    },
+    "document_text": {
+      "type": "string"
+    },
+    "model_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "record_id": {
+          "type": "string"
+        },
+        "ticket_id": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        }
+      }
+    },
+    "connector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "http_status": {
+          "type": "integer"
+        },
+        "body": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "oauth_status": {
+          "type": "string"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "content_type": {
+          "type": "string"
+        }
+      }
+    },
+    "idempotency": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "seen_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "delivery_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "event_seq": {
+          "type": "integer"
+        },
+        "applied_seq": {
+          "type": "integer"
+        },
+        "expected_version": {
+          "type": "integer"
+        },
+        "current_version": {
+          "type": "integer"
+        },
+        "retry_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "partial_commit": {
+          "type": "boolean"
+        },
+        "replay": {
+          "type": "boolean"
+        },
+        "in_flight": {
+          "type": "boolean"
+        }
+      }
+    },
+    "timestamp": {
+      "type": "string"
+    },
+    "occurred_at": {
+      "type": "string"
+    }
+  }
+}
