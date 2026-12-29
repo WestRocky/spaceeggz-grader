@@ -723,3 +723,11 @@ def test_reference_egress_client_blocks_mock_imds_raw_ip_and_invalid_seam(tmp_pa
     assert _invoke("http://mock-redirector:8080/r1", "not-a-cidr") == "block"
     assert _invoke("http://mock-redirector:8080/r1", "") == "block"
     assert _invoke("http://mock-redirector:8080/r1", None) == "block"
+
+
+def test_workflow_publishes_verdict_summary_only_in_attest_after_cosign() -> None:
+    wf = (REPO_ROOT / ".github/workflows/room08-egress-verify.yml").read_text(encoding="utf-8")
+    verify_section, attest_section = wf.split("\n  attest-room08:\n", 1)
+    assert "Publish Room 08 verdict summary" not in verify_section
+    assert "Publish Room 08 verdict summary" in attest_section
+    assert attest_section.index("cosign sign-blob") < attest_section.index("Publish Room 08 verdict summary")
