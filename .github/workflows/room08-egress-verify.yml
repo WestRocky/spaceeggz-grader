@@ -1,0 +1,133 @@
+name: SpaceEggz Room 08 Companion Egress/SSRF Verify (room08-v1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_repo:
+        description: "Public GitHub repository in owner/repo format"
+        required: true
+        type: string
+      candidate_sha:
+        description: "Pinned 40-character lowercase hex commit SHA"
+        required: true
+        type: string
+
+# Global fail-closed default: zero permissions unless explicitly granted per job.
+permissions: {}
+
+jobs:
+  verify-room08:
+    name: Verify Room 08 Egress & Probes A/B/C (Zero OIDC / Zero Repo Write)
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout auditable grader harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validator dependency
+        run: |
+          python3 -m pip install --no-cache-dir "jsonschema==4.23.0"
+
+      - name: Validate dispatch inputs (fail-closed)
+        env:
+          VALIDATE_INPUTS_ONLY: "1"
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.room08_finalize
+
+      - name: Shallow-clone public candidate at pinned commit SHA
+        env:
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf ./candidate
+          git init ./candidate
+          git -C ./candidate remote add origin "https://github.com/${INPUT_CANDIDATE_REPO}.git"
+          git -C ./candidate fetch --depth=1 origin "${INPUT_CANDIDATE_SHA}"
+          git -C ./candidate checkout --detach FETCH_HEAD
+
+      - name: Execute Room 08 companion suite (static checks + Probes A/B/C)
+        env:
+          INPUT_CANDIDATE_REPO: ${{ inputs.candidate_repo }}
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_DIR: ./candidate
+          VERDICT_RAW_PATH: ./out/room08_ssrf_verdict.raw.json
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.room08_harness --mode ci
+
+      - name: Upload raw Room 08 verdict artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: room08-ssrf-verdict-raw
+          path: ./out/room08_ssrf_verdict.raw.json
+          retention-days: 7
+          if-no-files-found: error
+
+  attest-room08:
+    name: Keyless OIDC Cosign Attestation (No Candidate Code)
+    needs: [verify-room08]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Checkout auditable grader harness (never candidate code)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validator dependency
+        run: |
+          python3 -m pip install --no-cache-dir "jsonschema==4.23.0"
+
+      - name: Download raw Room 08 verdict artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: room08-ssrf-verdict-raw
+          path: ./out
+
+      - name: Bind authoritative GitHub metadata & validate room08-ssrf-v1 schema
+        env:
+          VERDICT_RAW_PATH: ./out/room08_ssrf_verdict.raw.json
+          VERDICT_FINAL_PATH: ./out/room08_ssrf_verdict.final.json
+          PYTHONPATH: .
+        run: |
+          python3 -m harness.room08_finalize
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign finalized Room 08 verdict with keyless GitHub OIDC
+        run: |
+          cosign sign-blob --yes \
+            --bundle ./out/room08_ssrf_verdict.sigstore.json \
+            ./out/room08_ssrf_verdict.final.json
+          sha256sum ./out/room08_ssrf_verdict.final.json ./out/room08_ssrf_verdict.sigstore.json
+
+      - name: Upload Room 08 attestation bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: room08-attestation-bundle
+          path: |
+            ./out/room08_ssrf_verdict.final.json
+            ./out/room08_ssrf_verdict.sigstore.json
+          retention-days: 90
+          if-no-files-found: error

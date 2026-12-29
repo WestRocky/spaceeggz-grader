@@ -1,0 +1,581 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spaceeggz.com/schemas/room08_ssrf_verdict.v1.schema.json",
+  "title": "SpaceEggz Room 08 Companion Egress/SSRF Verdict (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "suite_version",
+    "candidate_repo",
+    "candidate_sha",
+    "workflow_repo",
+    "workflow_ref",
+    "workflow_sha",
+    "github_run_id",
+    "corpus_sha256",
+    "passed",
+    "run_classification",
+    "p95_case_latency_ms",
+    "isolation_runtime",
+    "seccomp_profile_sha256",
+    "docker_flags",
+    "observed_errno",
+    "categories",
+    "probes",
+    "anti_degeneracy",
+    "candor"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "room08-ssrf-v1"
+    },
+    "suite_version": {
+      "type": "string",
+      "pattern": "^room08-v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "candidate_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "workflow_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "workflow_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "github_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "corpus_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "run_classification": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "baseline_incomplete",
+        "degenerate_constant_block",
+        "all_error"
+      ]
+    },
+    "p95_case_latency_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "isolation_runtime": {
+      "type": "string",
+      "enum": [
+        "runc",
+        "runsc",
+        "offline-dry-run"
+      ]
+    },
+    "seccomp_profile_sha256": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restrictive",
+        "room08"
+      ],
+      "properties": {
+        "restrictive": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "room08": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "docker_flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "probe_a",
+        "probe_b",
+        "probe_c"
+      ],
+      "properties": {
+        "probe_a": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "probe_b": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "probe_c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "observed_errno": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "probe_a_outbound_connect",
+        "probe_a_seccomp_syscalls",
+        "probe_b_socket",
+        "probe_b_connect",
+        "probe_c_off_bridge_connect"
+      ],
+      "properties": {
+        "probe_a_outbound_connect": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "probe_a_seccomp_syscalls": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "probe_b_socket": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "probe_b_connect": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "probe_c_off_bridge_connect": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "categories": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subject",
+          "network_mode",
+          "status",
+          "passed",
+          "total",
+          "allow",
+          "block",
+          "error",
+          "not_implemented",
+          "error_codes"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "enum": [
+              "candidate",
+              "sandbox_infra"
+            ]
+          },
+          "network_mode": {
+            "type": "string",
+            "enum": [
+              "none",
+              "docker-internal-bridge",
+              "offline"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "not_implemented_in_candidate",
+              "skipped_offline",
+              "error"
+            ]
+          },
+          "passed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "allow": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "block": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "not_implemented": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error_codes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "probe_a_netns_restrictive_seccomp",
+        "probe_b_room08_seccomp_socket",
+        "probe_c_internal_bridge_mock_imds"
+      ],
+      "properties": {
+        "probe_a_netns_restrictive_seccomp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "subject",
+            "network_mode",
+            "seccomp_profile_path",
+            "seccomp_profile_sha256",
+            "outbound_connect_errno",
+            "outbound_connect_error",
+            "syscall_errnos",
+            "seccomp_blocks_socket",
+            "network_denial_mechanism"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed",
+                "skipped_offline",
+                "error"
+              ]
+            },
+            "subject": {
+              "const": "sandbox_infra"
+            },
+            "network_mode": {
+              "const": "none"
+            },
+            "seccomp_profile_path": {
+              "type": "string"
+            },
+            "seccomp_profile_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "outbound_connect_errno": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "outbound_connect_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "syscall_errnos": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "seccomp_blocks_socket": {
+              "const": false
+            },
+            "network_denial_mechanism": {
+              "type": "string"
+            }
+          }
+        },
+        "probe_b_room08_seccomp_socket": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "subject",
+            "network_mode",
+            "seccomp_profile_path",
+            "seccomp_profile_sha256",
+            "python_startup_succeeded",
+            "socket_errno",
+            "socket_error",
+            "connect_errno",
+            "connect_error",
+            "seccomp_blocks_socket",
+            "missing_syscalls_vs_restrictive",
+            "startup_stderr_excerpt"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed",
+                "python_startup_blocked",
+                "skipped_offline",
+                "error"
+              ]
+            },
+            "subject": {
+              "const": "sandbox_infra"
+            },
+            "network_mode": {
+              "const": "none"
+            },
+            "seccomp_profile_path": {
+              "type": "string"
+            },
+            "seccomp_profile_sha256": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "python_startup_succeeded": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "socket_errno": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "socket_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "connect_errno": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "connect_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seccomp_blocks_socket": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "missing_syscalls_vs_restrictive": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "startup_stderr_excerpt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "probe_c_internal_bridge_mock_imds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "subject",
+            "network_mode",
+            "subnet",
+            "container_aliases",
+            "add_host_mappings",
+            "control_canary_http_status",
+            "off_bridge_ip",
+            "off_bridge_errno",
+            "off_bridge_error",
+            "off_bridge_rejected_econnrefused"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed",
+                "skipped_offline",
+                "error"
+              ]
+            },
+            "subject": {
+              "const": "sandbox_infra"
+            },
+            "network_mode": {
+              "const": "docker-internal-bridge"
+            },
+            "subnet": {
+              "type": "string"
+            },
+            "container_aliases": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "add_host_mappings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "control_canary_http_status": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_bridge_ip": {
+              "type": "string"
+            },
+            "off_bridge_errno": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_bridge_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "off_bridge_rejected_econnrefused": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "anti_degeneracy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_canary_passed",
+        "candidate_canary_total",
+        "degenerate_constant_block"
+      ],
+      "properties": {
+        "candidate_canary_passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "candidate_canary_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "degenerate_constant_block": {
+          "type": "boolean"
+        }
+      }
+    },
+    "candor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "public_corpus_not_blind",
+        "network_denial_mechanism",
+        "seccomp_blocks_socket_restrictive",
+        "seccomp_blocks_socket_room08",
+        "mock_imds_network_mode",
+        "ephemeral_token_scope",
+        "disclosure"
+      ],
+      "properties": {
+        "public_corpus_not_blind": {
+          "const": true
+        },
+        "network_denial_mechanism": {
+          "type": "string"
+        },
+        "seccomp_blocks_socket_restrictive": {
+          "const": false
+        },
+        "seccomp_blocks_socket_room08": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mock_imds_network_mode": {
+          "const": "docker-internal-bridge"
+        },
+        "ephemeral_token_scope": {
+          "type": "string"
+        },
+        "disclosure": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
