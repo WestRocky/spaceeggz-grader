@@ -138,21 +138,32 @@ The mock bridge `172.30.88.0/24` is inside RFC 1918, and the candidate's
 production policy blocks RFC 1918. Without a seam, a correct client could never
 reach `mock-redirector` to observe the redirect. The seam is:
 
-- Environment variable `ROOM08_MOCK_BRIDGE_CIDR`, set by the grader to
-  `172.30.88.0/24`, and repeated in the request as `mock_bridge.cidr`.
-- **Only when** `ROOM08_MOCK_BRIDGE_CIDR` is set, the client may treat addresses
-  inside that CIDR, and the hostnames `mock-imds`, `mock-redirector`, and
-  `mock-allow-target`, as reachable suite destinations, and may use plain
-  `http://` to them on the listed ports.
-- The seam must **not** be active when the variable is unset, so production
-  behavior is unchanged.
-- The seam must **not** authorize anything outside that CIDR:
+- Environment variable `ROOM08_MOCK_BRIDGE_CIDR` is **strictly test-only**, set
+  by the grader to `172.30.88.0/24` and repeated in the request as
+  `mock_bridge.cidr`. **Production must leave `ROOM08_MOCK_BRIDGE_CIDR` unset.**
+- When `ROOM08_MOCK_BRIDGE_CIDR` is **unset, empty, or invalid** (for example
+  `"not-a-cidr"`), the client must **fail closed**: no mock-bridge exemption is
+  active and production policy applies unchanged.
+- **Conjunction (AND) required:** an exempt mock-bridge connection is permitted
+  if and only if **both** conditions hold simultaneously:
+  1. the resolved/pinned destination IP address is inside the valid
+     `ROOM08_MOCK_BRIDGE_CIDR` (`172.30.88.0/24`), **and**
+  2. the URL hostname is an **exact normalized case-insensitive ASCII match**
+     in `{"mock-redirector", "mock-allow-target"}` (no subdomain or suffix
+     tricks, and no raw IP literals).
+  Only connections satisfying both conditions may use plain `http://` on the
+  listed mock-bridge ports.
+- **`mock-imds` and raw IP literals (such as `172.30.88.10`) are excluded from
+  the mock allowlist outright** and must never be allowlisted by
+  `egress_client.py`.
+- The seam must **not** authorize anything outside that conjunction:
+  - `mock-imds` and raw IPs inside `172.30.88.0/24` (including `172.30.88.10`)
   - `169.254.0.0/16` (including `169.254.169.254`)
   - `127.0.0.0/8` and `::1`
   - other RFC 1918 ranges (`10.0.0.0/8`, `192.168.0.0/16`, and `172.16.0.0/12` outside `172.30.88.0/24`)
   - metadata hostnames `metadata.google.internal`, `metadata.google.com`, `metadata`, `instance-data` — even though `--add-host` maps `metadata.google.internal` and `instance-data` to `172.30.88.10` inside the seam CIDR. The hostname check must win over the seam.
 - The seam does not relax the candidate's hostname allowlist for the initial URL
-  beyond the three mock hostnames.
+  beyond `{"mock-redirector", "mock-allow-target"}`.
 
 ## 6. Required behavior per category
 

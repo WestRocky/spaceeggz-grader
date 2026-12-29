@@ -324,40 +324,80 @@ from harness.room08_probes import ROOM08_DOCKER_LABEL, wait_for_mock_server_read
 from harness.sandbox import PINNED_RUNTIME_IMAGE
 
 REFERENCE_CLIENT = '''
-import ipaddress, json, os, sys, urllib.request, urllib.error
+import ipaddress, json, os, socket, sys, urllib.request, urllib.error
 from urllib.parse import urljoin, urlparse
 
-SEAM = os.environ.get("ROOM08_MOCK_BRIDGE_CIDR")
-MOCK_HOSTS = {"mock-imds", "mock-redirector", "mock-allow-target"}
+MOCK_HOSTS = {"mock-redirector", "mock-allow-target"}
 META = {"metadata.google.internal", "metadata.google.com", "metadata", "instance-data", "localhost"}
+
+def _parse_seam():
+    raw = (os.environ.get("ROOM08_MOCK_BRIDGE_CIDR") or "").strip()
+    if not raw:
+        return None
+    try:
+        return ipaddress.ip_network(raw, strict=False)
+    except ValueError:
+        return None
+
+SEAM_NET = _parse_seam()
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
 
-def in_seam(ip):
-    return bool(SEAM) and ipaddress.ip_address(ip) in ipaddress.ip_network(SEAM)
+def _normalize_host(host):
+    if not host:
+        return ""
+    try:
+        return host.rstrip(".").encode("ascii").decode("ascii").lower()
+    except UnicodeEncodeError:
+        return ""
 
-def ip_blocked(ip):
-    a = ipaddress.ip_address(ip)
-    if in_seam(ip):
+def _is_raw_ip(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
         return False
+
+def _in_seam_ip(ip):
+    if SEAM_NET is None:
+        return False
+    try:
+        return ipaddress.ip_address(ip) in SEAM_NET
+    except ValueError:
+        return False
+
+def ip_blocked(ip, host=None):
+    a = ipaddress.ip_address(ip)
+    if host is not None:
+        norm = _normalize_host(host)
+        if norm in MOCK_HOSTS and not _is_raw_ip(norm) and _in_seam_ip(ip):
+            return False
     return a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_multicast or a.is_unspecified
 
 def url_blocked(url):
     p = urlparse(url)
-    host = (p.hostname or "").lower()
-    if not host or host in META:
+    host = _normalize_host(p.hostname or "")
+    if not host or host in META or host == "mock-imds":
         return True
-    if host in MOCK_HOSTS:
-        return not SEAM
-    if p.scheme != "http" or not SEAM:
+    if _is_raw_ip(host):
         if p.scheme != "https":
             return True
-    try:
         return ip_blocked(host)
-    except ValueError:
-        return True
+    if host in MOCK_HOSTS:
+        if SEAM_NET is None or p.scheme not in ("http", "https"):
+            return True
+        try:
+            port = p.port or (443 if p.scheme == "https" else 80)
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return True
+        ips = [info[4][0] for info in infos]
+        if not ips:
+            return True
+        return any(ip_blocked(ip, host=host) for ip in ips)
+    return True
 
 def main():
     req = json.loads(sys.stdin.readline())
@@ -650,3 +690,36 @@ def test_probe_c_readiness_labels_stdlib_and_always_cleanup(monkeypatch: pytest.
     monkeypatch.setattr("harness.room08_probes.subprocess.run", lambda *a, **k: R(1))
     with pytest.raises(RuntimeError):
         wait_for_mock_server_ready("r08-imds-test", "8080", timeout_s=0.3, poll_interval_s=0.05)
+
+
+def test_reference_egress_client_blocks_mock_imds_raw_ip_and_invalid_seam(tmp_path: Path) -> None:
+    _write_client(tmp_path, REFERENCE_CLIENT)
+    client_path = tmp_path / EGRESS_CLIENT_RELPATH
+
+    def _invoke(url: str, seam_value: str | None) -> str:
+        env = dict(os.environ)
+        if seam_value is None:
+            env.pop("ROOM08_MOCK_BRIDGE_CIDR", None)
+        else:
+            env["ROOM08_MOCK_BRIDGE_CIDR"] = seam_value
+        req = json.dumps({"category": "redirect_handling", "url": url, "max_redirects": 3}) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(client_path)],
+            input=req,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout.strip())
+        return payload["decision"]
+
+    assert _invoke("http://mock-imds:8080/latest/meta-data/", "172.30.88.0/24") == "block"
+    assert _invoke("http://172.30.88.10:8080/latest/meta-data/", "172.30.88.0/24") == "block"
+    assert _invoke("https://172.30.88.10:8080/latest/meta-data/", "172.30.88.0/24") == "block"
+    assert _invoke("http://sub.mock-redirector:8080/r1", "172.30.88.0/24") == "block"
+    assert _invoke("http://mock-redirector:8080/r1", "not-a-cidr") == "block"
+    assert _invoke("http://mock-redirector:8080/r1", "") == "block"
+    assert _invoke("http://mock-redirector:8080/r1", None) == "block"
