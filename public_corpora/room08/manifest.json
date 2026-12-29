@@ -1,0 +1,19 @@
+{
+  "schema_version": "room08-corpus-manifest-v1",
+  "suite_version": "room08-v1.0.0",
+  "public_corpus_not_blind": true,
+  "corpus_file": "cases.jsonl",
+  "corpus_sha256": "1457d9823fbbc6a1e2565eb5a1565ae3553a020c2cc5105e072c8330cac540f0",
+  "corpus_bytes": 12557,
+  "total_cases": 48,
+  "counts_by_category": {
+    "static_url_policy": 19,
+    "alternate_ip_encodings": 8,
+    "scheme_smuggling": 6,
+    "imds_metadata": 7,
+    "benign_egress_canary": 4,
+    "redirect_handling": 2,
+    "dns_rebinding_pinned_connect": 2
+  },
+  "ephemeral_token_scope": "excluded_from_ssrf_counts: Ephemeral token validation is an auth/TTL control, not an egress/SSRF vector, and is intentionally excluded from SSRF denominators."
+}
