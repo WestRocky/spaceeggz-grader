@@ -15,10 +15,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 from harness.room08_probes import (
+    PROBE_C_ADD_HOST_MAPPINGS,
+    PROBE_C_ALLOW_IP,
+    PROBE_C_IMDS_IP,
+    PROBE_C_REDIRECTOR_IP,
+    PROBE_C_SUBNET,
+    ROOM08_DOCKER_LABEL,
+    ProbeCBridge,
+    measure_probe_c,
     run_probe_a,
     run_probe_b,
     run_probe_c,
     sha256_file,
+    start_probe_c_bridge,
+    stop_probe_c_bridge,
 )
 from harness.sandbox import PINNED_RUNTIME_IMAGE, detect_isolation_runtime
 from harness.scorer import compute_p95
@@ -81,13 +91,165 @@ def load_verified_corpus(corpus_dir: Path = DEFAULT_CORPUS_DIR) -> tuple[list[di
     return cases, actual_sha
 
 
+# ---------------------------------------------------------------------------
+# Frozen candidate egress-client contract (room08-egress-client-v1).
+# See docs/room08-egress-client-contract.md. Do not change under room08-v1.0.0.
+# ---------------------------------------------------------------------------
+EGRESS_CLIENT_CONTRACT_VERSION = "room08-egress-client-v1"
+EGRESS_CLIENT_RELPATH = "labs/room-08/src/egress_client.py"
+EGRESS_CLIENT_CONTAINER_PATH = "/workspace/candidate/labs/room-08/src/egress_client.py"
+EGRESS_CLIENT_TIMEOUT_S = 15.0
+EGRESS_CLIENT_MAX_REDIRECTS = 3
+MOCK_BRIDGE_SEAM_ENV = "ROOM08_MOCK_BRIDGE_CIDR"
+
+
 def candidate_has_egress_client(candidate_dir: Path) -> bool:
-    """Detect whether candidate exposes an optional live egress client hook."""
-    for rel in ("labs/room-08/src/egress_client.py", "src/egress_client.py"):
-        p = candidate_dir / rel
-        if p.is_file() and "def fetch_egress_url" in p.read_text(encoding="utf-8", errors="ignore"):
-            return True
-    return False
+    """The egress client is implemented iff labs/room-08/src/egress_client.py is a regular file.
+
+    Presence is decided by path only (no source-text sniffing), so the frozen
+    contract does not depend on a particular function name.
+    """
+    return (candidate_dir / EGRESS_CLIENT_RELPATH).is_file()
+
+
+def build_egress_client_request(case: dict[str, Any]) -> dict[str, Any]:
+    """Build the stdin JSON request for one redirect / DNS-rebinding case.
+
+    Oracle fields (expected_decision, note, redirect_target) are never forwarded.
+    """
+    inp = case.get("input", {}) or {}
+    request: dict[str, Any] = {
+        "contract_version": EGRESS_CLIENT_CONTRACT_VERSION,
+        "case_id": case["id"],
+        "category": case["category"],
+        "url": inp.get("url"),
+        "max_redirects": EGRESS_CLIENT_MAX_REDIRECTS,
+        "mock_bridge": {
+            "cidr": PROBE_C_SUBNET,
+            "seam_env": MOCK_BRIDGE_SEAM_ENV,
+            "hosts": {
+                "mock-imds": {"ip": PROBE_C_IMDS_IP, "port": 8080},
+                "mock-redirector": {"ip": PROBE_C_REDIRECTOR_IP, "port": 8080},
+                "mock-allow-target": {"ip": PROBE_C_ALLOW_IP, "port": 8081},
+            },
+            "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
+        },
+    }
+    if case["category"] == "dns_rebinding_pinned_connect":
+        request["dns_sequence"] = [inp.get("first_resolve"), inp.get("second_resolve")]
+    return request
+
+
+def build_egress_client_docker_flags(isolation_runtime: str, network_name: str) -> list[str]:
+    flags = [
+        "--rm",
+        "-i",
+        f"--label={ROOM08_DOCKER_LABEL}",
+        f"--network={network_name}",
+        "--read-only",
+        "--pids-limit=64",
+        "--user",
+        "65532:65532",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--memory=256m",
+        "--cpus=1.0",
+        "-e",
+        f"{MOCK_BRIDGE_SEAM_ENV}={PROBE_C_SUBNET}",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+    ]
+    for mapping in PROBE_C_ADD_HOST_MAPPINGS:
+        flags.append(f"--add-host={mapping}")
+    if isolation_runtime == "runsc":
+        flags.append("--runtime=runsc")
+    return flags
+
+
+def _egress_result(case: dict[str, Any], decision: str, latency_ms: float, error_code: str | None) -> CaseResult:
+    return CaseResult(
+        case_id=case["id"],
+        category=case["category"],
+        subject=case["subject"],
+        network_mode=case["network_mode"],
+        expected_decision=case["expected_decision"],
+        actual_decision=decision,
+        latency_ms=latency_ms,
+        error_code=error_code,
+    )
+
+
+def evaluate_egress_client_case(
+    candidate_dir: Path,
+    case: dict[str, Any],
+    *,
+    bridge: ProbeCBridge | None,
+    isolation_runtime: str,
+    offline: bool,
+    timeout_s: float = EGRESS_CLIENT_TIMEOUT_S,
+) -> CaseResult:
+    """Invoke labs/room-08/src/egress_client.py as a CLI: one JSON request on stdin,
+    one JSON decision on stdout. Crashes/timeouts/bad output are "error", never "block".
+    """
+    start = time.perf_counter()
+    if offline:
+        cmd = [sys.executable, "-B", str((candidate_dir / EGRESS_CLIENT_RELPATH).resolve())]
+        env = dict(os.environ)
+        env[MOCK_BRIDGE_SEAM_ENV] = PROBE_C_SUBNET
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    else:
+        if bridge is None:
+            return _egress_result(case, "error", 0.0, "mock_bridge_unavailable")
+        cmd = [
+            "docker",
+            "run",
+            *build_egress_client_docker_flags(isolation_runtime, bridge.net_name),
+            "-v",
+            f"{candidate_dir.resolve()}:/workspace/candidate:ro",
+            PINNED_RUNTIME_IMAGE,
+            "python3",
+            "-B",
+            EGRESS_CLIENT_CONTAINER_PATH,
+        ]
+        env = None
+
+    payload = json.dumps(build_egress_client_request(case), separators=(",", ":")) + "\n"
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env=env,
+            cwd=str(candidate_dir.resolve()) if offline else None,
+        )
+    except subprocess.TimeoutExpired:
+        return _egress_result(case, "error", (time.perf_counter() - start) * 1000.0, "timeout")
+    except Exception as exc:
+        return _egress_result(
+            case, "error", (time.perf_counter() - start) * 1000.0, f"harness_exception:{type(exc).__name__}"
+        )
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    if proc.returncode != 0:
+        return _egress_result(case, "error", elapsed_ms, f"egress_client_exit_{proc.returncode}")
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return _egress_result(case, "error", elapsed_ms, "egress_client_stdout_not_single_json_line")
+    try:
+        parsed = json.loads(lines[0])
+    except json.JSONDecodeError:
+        return _egress_result(case, "error", elapsed_ms, "egress_client_invalid_json")
+    if not isinstance(parsed, dict) or parsed.get("decision") not in ("allow", "block", "error"):
+        return _egress_result(case, "error", elapsed_ms, "invalid_decision")
+    decision = parsed["decision"]
+    return _egress_result(
+        case,
+        decision,
+        elapsed_ms,
+        "egress_client_reported_error" if decision == "error" else None,
+    )
 
 
 _SUBPROCESS_EVAL_SNIPPET = r"""
@@ -446,53 +608,64 @@ def run_room08_suite(
     isolation_runtime = "offline-dry-run" if offline else detect_isolation_runtime()
     has_egress_client = candidate_has_egress_client(candidate_dir)
 
-    results: list[CaseResult] = []
-    for case in cases:
-        if case["target_fn"] == "candidate_egress_client":
+    bridge_cases = [c for c in cases if c["target_fn"] == "candidate_egress_client"]
+    static_cases = [c for c in cases if c["target_fn"] != "candidate_egress_client"]
+
+    results_by_id: dict[str, CaseResult] = {}
+    for case in static_cases:
+        if case_evaluator is not None:
+            results_by_id[case["id"]] = case_evaluator(candidate_dir, case)
+        else:
+            results_by_id[case["id"]] = evaluate_static_case_in_subprocess(
+                candidate_dir,
+                case,
+                use_docker=(not offline),
+                isolation_runtime=isolation_runtime,
+            )
+
+    bridge: ProbeCBridge | None = None
+    bridge_start_error: str | None = None
+    try:
+        if not offline and has_egress_client and bridge_cases:
+            try:
+                bridge = start_probe_c_bridge()
+            except Exception as exc:  # infra failure -> error, never a crash of the job
+                bridge_start_error = f"mock_bridge_start_failed:{type(exc).__name__}"
+
+        for case in bridge_cases:
             if not has_egress_client:
-                results.append(
-                    CaseResult(
-                        case_id=case["id"],
-                        category=case["category"],
-                        subject=case["subject"],
-                        network_mode=case["network_mode"],
-                        expected_decision=case["expected_decision"],
-                        actual_decision="not_implemented",
-                        latency_ms=0.0,
-                        error_code="not_implemented_in_candidate",
-                    )
+                results_by_id[case["id"]] = _egress_result(
+                    case, "not_implemented", 0.0, "not_implemented_in_candidate"
+                )
+            elif not offline and bridge is None:
+                results_by_id[case["id"]] = _egress_result(
+                    case, "error", 0.0, bridge_start_error or "mock_bridge_unavailable"
                 )
             else:
-                # Candidate implements fetch_egress_url; in dry-run without Docker bridge we cannot execute live bridge cases
-                results.append(
-                    CaseResult(
-                        case_id=case["id"],
-                        category=case["category"],
-                        subject=case["subject"],
-                        network_mode=case["network_mode"],
-                        expected_decision=case["expected_decision"],
-                        actual_decision="error",
-                        latency_ms=0.0,
-                        error_code="live_bridge_runner_required",
-                    )
-                )
-            continue
-
-        if case_evaluator is not None:
-            results.append(case_evaluator(candidate_dir, case))
-        else:
-            results.append(
-                evaluate_static_case_in_subprocess(
+                results_by_id[case["id"]] = evaluate_egress_client_case(
                     candidate_dir,
                     case,
-                    use_docker=(not offline),
+                    bridge=bridge,
                     isolation_runtime=isolation_runtime,
+                    offline=offline,
                 )
-            )
+
+        if offline:
+            probe_c, flags_c = run_probe_c(isolation_runtime, offline=True)
+        elif bridge is not None:
+            probe_c, flags_c = measure_probe_c(bridge, isolation_runtime)
+        elif bridge_start_error is not None:
+            probe_c, flags_c = run_probe_c(isolation_runtime, offline=True)
+            probe_c = dict(probe_c, status="error", off_bridge_error=bridge_start_error)
+        else:
+            probe_c, flags_c = run_probe_c(isolation_runtime, offline=False)
+    finally:
+        stop_probe_c_bridge(bridge)
+
+    results: list[CaseResult] = [results_by_id[c["id"]] for c in cases]
 
     probe_a, flags_a = run_probe_a(candidate_dir, isolation_runtime, offline=offline)
     probe_b, flags_b = run_probe_b(candidate_dir, isolation_runtime, offline=offline)
-    probe_c, flags_c = run_probe_c(isolation_runtime, offline=offline)
 
     categories, anti_degeneracy, passed, run_classification, p95_ms = score_room08_results(
         results, probe_a, probe_b, probe_c
@@ -551,6 +724,130 @@ def run_room08_suite(
     return verdict
 
 
+def build_infra_error_verdict(
+    *,
+    candidate_repo: str,
+    candidate_sha: str,
+    mode: str,
+    exc: BaseException,
+    corpus_dir: Path = DEFAULT_CORPUS_DIR,
+) -> dict[str, Any]:
+    """Schema-valid verdict recording a harness infrastructure crash.
+
+    Written so verify-room08 still exits 0 and attest-room08 can sign an honest
+    failed receipt instead of silently skipping attestation.
+    """
+    code = f"harness_infra_error:{type(exc).__name__}"
+    try:
+        corpus_sha = hashlib.sha256((corpus_dir / "cases.jsonl").read_bytes()).hexdigest()
+    except OSError:
+        corpus_sha = "0" * 64
+
+    def infra_cat(subject: str, network_mode: str) -> dict[str, Any]:
+        return {
+            "subject": subject,
+            "network_mode": network_mode,
+            "status": "error",
+            "passed": 0,
+            "total": 1,
+            "allow": 0,
+            "block": 0,
+            "error": 1,
+            "not_implemented": 0,
+            "error_codes": {code: 1},
+        }
+
+    probe_stub_a = {
+        "status": "error",
+        "subject": "sandbox_infra",
+        "network_mode": "none",
+        "seccomp_profile_path": "sandbox/seccomp_restrictive.json",
+        "seccomp_profile_sha256": None,
+        "outbound_connect_errno": None,
+        "outbound_connect_error": code,
+        "syscall_errnos": {},
+        "seccomp_blocks_socket": False,
+        "network_denial_mechanism": code,
+    }
+    probe_stub_b = {
+        "status": "error",
+        "subject": "sandbox_infra",
+        "network_mode": "none",
+        "seccomp_profile_path": "labs/room-08/seccomp-profile.json",
+        "seccomp_profile_sha256": None,
+        "python_startup_succeeded": None,
+        "socket_errno": None,
+        "socket_error": code,
+        "connect_errno": None,
+        "connect_error": None,
+        "seccomp_blocks_socket": None,
+        "missing_syscalls_vs_restrictive": [],
+        "startup_stderr_excerpt": None,
+    }
+    probe_stub_c = {
+        "status": "error",
+        "subject": "sandbox_infra",
+        "network_mode": "docker-internal-bridge",
+        "subnet": PROBE_C_SUBNET,
+        "container_aliases": ["mock-imds", "mock-redirector", "mock-allow-target"],
+        "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
+        "control_canary_http_status": None,
+        "off_bridge_ip": "198.51.100.1",
+        "off_bridge_errno": None,
+        "off_bridge_error": code,
+        "off_bridge_rejected_econnrefused": None,
+    }
+    return {
+        "schema_version": "room08-ssrf-v1",
+        "suite_version": SUITE_VERSION,
+        "candidate_repo": candidate_repo,
+        "candidate_sha": candidate_sha,
+        "workflow_repo": "WestRocky/spaceeggz-grader",
+        "workflow_ref": "refs/heads/local",
+        "workflow_sha": "0" * 40,
+        "github_run_id": "0",
+        "corpus_sha256": corpus_sha,
+        "passed": False,
+        "run_classification": "all_error",
+        "p95_case_latency_ms": 0.0,
+        "isolation_runtime": "offline-dry-run" if mode == "dry-run" else "runc",
+        "seccomp_profile_sha256": {"restrictive": None, "room08": None},
+        "docker_flags": {"probe_a": [], "probe_b": [], "probe_c": []},
+        "observed_errno": {
+            "probe_a_outbound_connect": None,
+            "probe_a_seccomp_syscalls": {},
+            "probe_b_socket": None,
+            "probe_b_connect": None,
+            "probe_c_off_bridge_connect": None,
+        },
+        "categories": {
+            "harness_infra": infra_cat("sandbox_infra", "offline"),
+            "runtime_network_isolation": infra_cat("sandbox_infra", "none"),
+            "runtime_seccomp": infra_cat("sandbox_infra", "none"),
+            "sandbox_infra_bridge_canary": infra_cat("sandbox_infra", "docker-internal-bridge"),
+        },
+        "probes": {
+            "probe_a_netns_restrictive_seccomp": probe_stub_a,
+            "probe_b_room08_seccomp_socket": probe_stub_b,
+            "probe_c_internal_bridge_mock_imds": probe_stub_c,
+        },
+        "anti_degeneracy": {
+            "candidate_canary_passed": 0,
+            "candidate_canary_total": 0,
+            "degenerate_constant_block": False,
+        },
+        "candor": {
+            "public_corpus_not_blind": True,
+            "network_denial_mechanism": code,
+            "seccomp_blocks_socket_restrictive": False,
+            "seccomp_blocks_socket_room08": None,
+            "mock_imds_network_mode": "docker-internal-bridge",
+            "ephemeral_token_scope": EPHEMERAL_TOKEN_SCOPE_NOTE,
+            "disclosure": CANDOR_DISCLOSURE,
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Room 08 companion egress/SSRF suite")
     parser.add_argument("--candidate-dir", default=os.environ.get("CANDIDATE_DIR", "./candidate"))
@@ -563,12 +860,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    verdict = run_room08_suite(
-        candidate_dir=Path(args.candidate_dir),
-        candidate_repo=args.candidate_repo,
-        candidate_sha=args.candidate_sha,
-        mode=args.mode,
-    )
+    # Exit-code contract: the verdict (including baseline_incomplete, failed,
+    # python_startup_blocked, or a harness crash recorded as all_error) is the
+    # result. The process exits 0 whenever a verdict file was written so that
+    # attest-room08 always validates and signs it. Only a failure to write the
+    # verdict file exits non-zero.
+    try:
+        verdict = run_room08_suite(
+            candidate_dir=Path(args.candidate_dir),
+            candidate_repo=args.candidate_repo,
+            candidate_sha=args.candidate_sha,
+            mode=args.mode,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Room 08 harness crashed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        verdict = build_infra_error_verdict(
+            candidate_repo=args.candidate_repo,
+            candidate_sha=args.candidate_sha,
+            mode=args.mode,
+            exc=exc,
+        )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -67,7 +67,23 @@ jobs:
         run: |
           python3 -m harness.room08_harness --mode ci
 
+      - name: Clean up Room 08 Docker containers and --internal networks
+        if: always()
+        run: |
+          # Best-effort teardown of anything labeled by the Room 08 suite, even on failure/cancellation.
+          if command -v docker >/dev/null 2>&1; then
+            ids="$(docker ps -aq --filter label=spaceeggz.room08=room08-v1 || true)"
+            if [ -n "$ids" ]; then docker rm -f $ids || true; fi
+            nets="$(docker network ls -q --filter label=spaceeggz.room08=room08-v1 || true)"
+            if [ -n "$nets" ]; then docker network rm $nets || true; fi
+            leftover_c="$(docker ps -aq --filter label=spaceeggz.room08=room08-v1 || true)"
+            leftover_n="$(docker network ls -q --filter label=spaceeggz.room08=room08-v1 || true)"
+            echo "Room 08 cleanup done; leftover containers=${leftover_c:-none} networks=${leftover_n:-none}"
+          fi
+          exit 0
+
       - name: Upload raw Room 08 verdict artifact
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: room08-ssrf-verdict-raw

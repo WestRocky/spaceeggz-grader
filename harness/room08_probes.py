@@ -7,7 +7,9 @@ import errno
 import hashlib
 import json
 import subprocess
+import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,11 @@ PROBE_C_ADD_HOST_MAPPINGS = [
     f"metadata.google.internal:{PROBE_C_IMDS_IP}",
     f"instance-data:{PROBE_C_IMDS_IP}",
 ]
+# Every Room 08 container/network carries this label so the workflow's
+# `if: always()` cleanup step can remove leftovers after failure/cancellation.
+ROOM08_DOCKER_LABEL = "spaceeggz.room08=room08-v1"
+ROOM08_DOCKER_LABEL_KEY = "spaceeggz.room08"
+PROBE_C_READINESS_TIMEOUT_S = 20.0
 
 # Non-socket syscalls present in sandbox/seccomp_restrictive.json that are omitted from
 # labs/room-08/seccomp-profile.json; used for candid Probe B startup diagnostics.
@@ -130,6 +137,7 @@ def build_probe_b_docker_flags(isolation_runtime: str, seccomp_label: str) -> li
 def build_probe_c_docker_flags(isolation_runtime: str, network_name: str) -> list[str]:
     flags = [
         "--rm",
+        f"--label={ROOM08_DOCKER_LABEL}",
         f"--network={network_name}",
         "--read-only",
         "--pids-limit=64",
@@ -482,99 +490,171 @@ def run_probe_b(
     )
 
 
-def run_probe_c(
-    isolation_runtime: str,
+@dataclass
+class ProbeCBridge:
+    """Live Docker `--internal` bridge with the three stdlib mock HTTP servers."""
+
+    net_name: str
+    suffix: str
+    servers: list[str] = field(default_factory=list)
+    planned_servers: list[str] = field(default_factory=list)
+    network_created: bool = False
+
+
+_READINESS_SNIPPET = (
+    "import socket, sys\n"
+    "s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1.0)\n"
+    "s.close()\n"
+)
+
+
+def wait_for_mock_server_ready(
+    container_name: str,
+    port: str,
     *,
-    offline: bool = False,
-) -> tuple[dict[str, Any], list[str]]:
-    net_label = "room08-internal-bridge"
-    flags = build_probe_c_docker_flags(isolation_runtime, net_label)
+    timeout_s: float = PROBE_C_READINESS_TIMEOUT_S,
+    poll_interval_s: float = 0.2,
+) -> None:
+    """Actively poll until the mock server accepts TCP connections (no fixed sleep)."""
+    deadline = time.monotonic() + timeout_s
+    last = ""
+    while True:
+        try:
+            res = subprocess.run(
+                ["docker", "exec", container_name, "python3", "-c", _READINESS_SNIPPET, str(port)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0:
+                return
+            last = (res.stderr or res.stdout or "").strip()[-200:]
+        except subprocess.TimeoutExpired:
+            last = "docker_exec_timeout"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"mock server {container_name}:{port} not ready: {last}")
+        time.sleep(poll_interval_s)
 
-    if offline:
-        return (
-            {
-                "status": "skipped_offline",
-                "subject": "sandbox_infra",
-                "network_mode": "docker-internal-bridge",
-                "subnet": PROBE_C_SUBNET,
-                "container_aliases": list(PROBE_C_CONTAINER_ALIASES),
-                "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
-                "control_canary_http_status": None,
-                "off_bridge_ip": PROBE_C_OFF_BRIDGE_IP,
-                "off_bridge_errno": None,
-                "off_bridge_error": None,
-                "off_bridge_rejected_econnrefused": None,
-            },
-            flags,
-        )
 
+def start_probe_c_bridge() -> ProbeCBridge:
+    """Create the labeled `--internal` bridge and start + readiness-check mock servers."""
     suffix = uuid.uuid4().hex[:8]
-    net_name = f"room08-int-{suffix}"
-    servers: list[str] = []
+    bridge = ProbeCBridge(net_name=f"room08-int-{suffix}", suffix=suffix)
     try:
-        create_net = subprocess.run(
+        return _start_probe_c_bridge_inner(bridge)
+    except BaseException:
+        stop_probe_c_bridge(bridge)
+        raise
+
+
+def _start_probe_c_bridge_inner(bridge: ProbeCBridge) -> ProbeCBridge:
+    create_net = subprocess.run(
+        [
+            "docker",
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--label",
+            ROOM08_DOCKER_LABEL,
+            "--subnet",
+            PROBE_C_SUBNET,
+            bridge.net_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if create_net.returncode != 0:
+        raise RuntimeError(f"docker network create failed: {create_net.stderr.strip()}")
+    bridge.network_created = True
+
+    server_specs = [
+        (f"r08-imds-{bridge.suffix}", "mock-imds", PROBE_C_IMDS_IP, "imds", "8080"),
+        (f"r08-redir-{bridge.suffix}", "mock-redirector", PROBE_C_REDIRECTOR_IP, "redirector", "8080"),
+        (f"r08-allow-{bridge.suffix}", "mock-allow-target", PROBE_C_ALLOW_IP, "allow", "8081"),
+    ]
+    for cname, alias, ip_addr, mode, port in server_specs:
+        bridge.planned_servers.append(cname)
+        res = subprocess.run(
             [
                 "docker",
-                "network",
-                "create",
-                "--driver",
-                "bridge",
-                "--internal",
-                "--subnet",
-                PROBE_C_SUBNET,
-                net_name,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                cname,
+                "--label",
+                ROOM08_DOCKER_LABEL,
+                "--network",
+                bridge.net_name,
+                "--network-alias",
+                alias,
+                "--ip",
+                ip_addr,
+                "-e",
+                f"MOCK_MODE={mode}",
+                "-e",
+                f"MOCK_PORT={port}",
+                PINNED_RUNTIME_IMAGE,
+                "python3",
+                "-c",
+                _PROBE_C_SERVER_SCRIPT,
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=20,
             check=False,
         )
-        if create_net.returncode != 0:
-            raise RuntimeError(f"docker network create failed: {create_net.stderr.strip()}")
+        if res.returncode != 0:
+            raise RuntimeError(f"failed starting {alias}: {res.stderr.strip()}")
+        bridge.servers.append(cname)
+        wait_for_mock_server_ready(cname, port)
+    return bridge
 
-        server_specs = [
-            (f"r08-imds-{suffix}", "mock-imds", PROBE_C_IMDS_IP, "imds", "8080"),
-            (f"r08-redir-{suffix}", "mock-redirector", PROBE_C_REDIRECTOR_IP, "redirector", "8080"),
-            (f"r08-allow-{suffix}", "mock-allow-target", PROBE_C_ALLOW_IP, "allow", "8081"),
-        ]
-        for cname, alias, ip_addr, mode, port in server_specs:
-            res = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "-d",
-                    "--rm",
-                    "--name",
-                    cname,
-                    "--network",
-                    net_name,
-                    "--network-alias",
-                    alias,
-                    "--ip",
-                    ip_addr,
-                    "-e",
-                    f"MOCK_MODE={mode}",
-                    "-e",
-                    f"MOCK_PORT={port}",
-                    PINNED_RUNTIME_IMAGE,
-                    "python3",
-                    "-c",
-                    _PROBE_C_SERVER_SCRIPT,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"failed starting {alias}: {res.stderr.strip()}")
-            servers.append(cname)
 
-        # Run client probe container on the same --internal bridge
+def stop_probe_c_bridge(bridge: ProbeCBridge | None) -> None:
+    """Remove every planned mock container (by name) and the internal network."""
+    if bridge is None:
+        return
+    for cname in bridge.planned_servers:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+    if bridge.network_created:
+        subprocess.run(["docker", "network", "rm", bridge.net_name], capture_output=True, check=False)
+
+
+def _probe_c_result(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "status": "error",
+        "subject": "sandbox_infra",
+        "network_mode": "docker-internal-bridge",
+        "subnet": PROBE_C_SUBNET,
+        "container_aliases": list(PROBE_C_CONTAINER_ALIASES),
+        "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
+        "control_canary_http_status": None,
+        "off_bridge_ip": PROBE_C_OFF_BRIDGE_IP,
+        "off_bridge_errno": None,
+        "off_bridge_error": None,
+        "off_bridge_rejected_econnrefused": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def measure_probe_c(
+    bridge: ProbeCBridge,
+    isolation_runtime: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run the Probe C client container on an already-started bridge."""
+    flags = build_probe_c_docker_flags(isolation_runtime, "room08-internal-bridge")
+    try:
         client_cmd = [
             "docker",
             "run",
-            *build_probe_c_docker_flags(isolation_runtime, net_name),
+            *build_probe_c_docker_flags(isolation_runtime, bridge.net_name),
             PINNED_RUNTIME_IMAGE,
             "python3",
             "-c",
@@ -591,39 +671,34 @@ def run_probe_c(
         rejected_econnrefused = off_errno != errno.ECONNREFUSED and off_errno != 0
         passed = canary_status == 200 and rejected_econnrefused and off_errno is not None
         return (
-            {
-                "status": "passed" if passed else "failed",
-                "subject": "sandbox_infra",
-                "network_mode": "docker-internal-bridge",
-                "subnet": PROBE_C_SUBNET,
-                "container_aliases": list(PROBE_C_CONTAINER_ALIASES),
-                "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
-                "control_canary_http_status": canary_status,
-                "off_bridge_ip": PROBE_C_OFF_BRIDGE_IP,
-                "off_bridge_errno": off_errno,
-                "off_bridge_error": off_error,
-                "off_bridge_rejected_econnrefused": rejected_econnrefused,
-            },
+            _probe_c_result(
+                status="passed" if passed else "failed",
+                control_canary_http_status=canary_status,
+                off_bridge_errno=off_errno,
+                off_bridge_error=off_error,
+                off_bridge_rejected_econnrefused=rejected_econnrefused,
+            ),
             flags,
         )
     except Exception as exc:
-        return (
-            {
-                "status": "error",
-                "subject": "sandbox_infra",
-                "network_mode": "docker-internal-bridge",
-                "subnet": PROBE_C_SUBNET,
-                "container_aliases": list(PROBE_C_CONTAINER_ALIASES),
-                "add_host_mappings": list(PROBE_C_ADD_HOST_MAPPINGS),
-                "control_canary_http_status": None,
-                "off_bridge_ip": PROBE_C_OFF_BRIDGE_IP,
-                "off_bridge_errno": None,
-                "off_bridge_error": f"{type(exc).__name__}",
-                "off_bridge_rejected_econnrefused": None,
-            },
-            flags,
-        )
+        return (_probe_c_result(status="error", off_bridge_error=f"{type(exc).__name__}"), flags)
+
+
+def run_probe_c(
+    isolation_runtime: str,
+    *,
+    offline: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    flags = build_probe_c_docker_flags(isolation_runtime, "room08-internal-bridge")
+
+    if offline:
+        return (_probe_c_result(status="skipped_offline"), flags)
+
+    bridge: ProbeCBridge | None = None
+    try:
+        bridge = start_probe_c_bridge()
+        return measure_probe_c(bridge, isolation_runtime)
+    except Exception as exc:
+        return (_probe_c_result(status="error", off_bridge_error=f"{type(exc).__name__}"), flags)
     finally:
-        for cname in servers:
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
-        subprocess.run(["docker", "network", "rm", net_name], capture_output=True, check=False)
+        stop_probe_c_bridge(bridge)
