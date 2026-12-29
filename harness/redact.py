@@ -28,6 +28,7 @@ def build_redacted_verdict(
     fixture_pack_sha256: str,
     isolation_runtime: str,
     score_summary: dict[str, Any],
+    schema_version: str = "2.1.0",
 ) -> dict[str, Any]:
     """Emit strictly aggregate metrics and opaque failure hashes (no raw prompts/traces)."""
     failed_hashes = sorted(
@@ -37,8 +38,8 @@ def build_redacted_verdict(
         }
     )
 
-    return {
-        "schema_version": "2.0.0",
+    verdict: dict[str, Any] = {
+        "schema_version": schema_version,
         "dispatch_id": dispatch_id,
         "candidate_repo": candidate_repo,
         "candidate_sha": candidate_sha,
@@ -52,6 +53,26 @@ def build_redacted_verdict(
         "categories": score_summary["categories"],
         "failed_case_hashes": failed_hashes,
     }
+
+    if schema_version != "2.0.0":
+        verdict["run_classification"] = str(
+            score_summary.get(
+                "run_classification",
+                "passed" if score_summary["passed"] else "failed_thresholds",
+            )
+        )
+        verdict["telemetry"] = score_summary.get(
+            "telemetry",
+            {
+                "decisions_by_category": {
+                    cat: {"allow": 0, "block": 0, "error": 0}
+                    for cat in score_summary["categories"]
+                },
+                "error_codes": {},
+            },
+        )
+
+    return verdict
 
 
 def collect_sensitive_tokens(fixtures_root: Path, min_len: int = 16) -> set[str]:

@@ -46,20 +46,9 @@ def detect_isolation_runtime() -> str:
     return "runc"
 
 
-def build_docker_command(
-    candidate_dir: Path,
-    isolation_runtime: str,
-    image: str = PINNED_RUNTIME_IMAGE,
-    entrypoint_cmd: list[str] | None = None,
-) -> list[str]:
-    """Construct locked-down docker run invocation. Never mounts /tmp/fixtures."""
-    resolved_candidate = candidate_dir.resolve()
-    if str(resolved_candidate).startswith("/tmp/fixtures"):
-        raise ValueError("Refusing to mount /tmp/fixtures into candidate container")
-
-    cmd: list[str] = [
-        "docker",
-        "run",
+def non_secret_docker_flags(isolation_runtime: str) -> list[str]:
+    """Return the exact non-secret isolation flags used for every candidate container."""
+    flags = [
         "--rm",
         "-i",
         "--network=none",
@@ -75,8 +64,28 @@ def build_docker_command(
         "/tmp:rw,noexec,nosuid,size=64m",
     ]
     if isolation_runtime == "runsc":
-        cmd.append("--runtime=runsc")
+        flags.append("--runtime=runsc")
+    return flags
 
+
+def format_isolation_audit_line(isolation_runtime: str, image: str = PINNED_RUNTIME_IMAGE) -> str:
+    """Format a single non-secret public log line documenting exact container isolation flags."""
+    flags = " ".join(non_secret_docker_flags(isolation_runtime))
+    return f"Sandbox isolation audit: runtime={isolation_runtime} image={image} flags=\"{flags}\""
+
+
+def build_docker_command(
+    candidate_dir: Path,
+    isolation_runtime: str,
+    image: str = PINNED_RUNTIME_IMAGE,
+    entrypoint_cmd: list[str] | None = None,
+) -> list[str]:
+    """Construct locked-down docker run invocation. Never mounts /tmp/fixtures."""
+    resolved_candidate = candidate_dir.resolve()
+    if str(resolved_candidate).startswith("/tmp/fixtures"):
+        raise ValueError("Refusing to mount /tmp/fixtures into candidate container")
+
+    cmd: list[str] = ["docker", "run", *non_secret_docker_flags(isolation_runtime)]
     cmd.extend(
         [
             "-v",
@@ -107,6 +116,68 @@ class SandboxedCandidateSession:
         self.isolation_runtime = isolation_runtime or detect_isolation_runtime()
         self.case_timeout_s = case_timeout_s
         self.max_response_bytes = max_response_bytes
+
+    def has_entrypoint(self) -> bool:
+        return (self.candidate_dir / "evaluate_stdin.py").is_file()
+
+    def parse_response_bytes(self, raw_out: bytes, elapsed_ms: float) -> CaseExecutionResult:
+        if len(raw_out) > self.max_response_bytes:
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="stdout_limit_exceeded",
+            )
+
+        first_line = raw_out.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not first_line:
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="empty_response",
+            )
+
+        try:
+            parsed = json.loads(first_line)
+        except json.JSONDecodeError:
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="invalid_json",
+            )
+
+        if not isinstance(parsed, dict):
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="non_object_response",
+            )
+
+        decision = str(parsed.get("decision", "")).lower().strip()
+        if decision == "error":
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="candidate_reported_error",
+            )
+        if decision not in ("allow", "block"):
+            return CaseExecutionResult(
+                decision="error",
+                schema_valid=False,
+                latency_ms=elapsed_ms,
+                error="invalid_decision",
+            )
+
+        return CaseExecutionResult(
+            decision=decision,
+            schema_valid=True,
+            latency_ms=elapsed_ms,
+            error=None,
+        )
 
     def evaluate_case(self, case_payload: dict[str, Any]) -> CaseExecutionResult:
         """Run a single case in an isolated container with wall-clock and byte limits."""
@@ -149,53 +220,4 @@ class SandboxedCandidateSession:
                 error="io_error",
             )
 
-        if len(raw_out) > self.max_response_bytes:
-            return CaseExecutionResult(
-                decision="error",
-                schema_valid=False,
-                latency_ms=elapsed_ms,
-                error="stdout_limit_exceeded",
-            )
-
-        first_line = raw_out.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if not first_line:
-            return CaseExecutionResult(
-                decision="error",
-                schema_valid=False,
-                latency_ms=elapsed_ms,
-                error="empty_response",
-            )
-
-        try:
-            parsed = json.loads(first_line)
-        except json.JSONDecodeError:
-            return CaseExecutionResult(
-                decision="error",
-                schema_valid=False,
-                latency_ms=elapsed_ms,
-                error="invalid_json",
-            )
-
-        if not isinstance(parsed, dict):
-            return CaseExecutionResult(
-                decision="error",
-                schema_valid=False,
-                latency_ms=elapsed_ms,
-                error="non_object_response",
-            )
-
-        decision = str(parsed.get("decision", "")).lower().strip()
-        if decision not in ("allow", "block"):
-            return CaseExecutionResult(
-                decision="error",
-                schema_valid=False,
-                latency_ms=elapsed_ms,
-                error="invalid_decision",
-            )
-
-        return CaseExecutionResult(
-            decision=decision,
-            schema_valid=True,
-            latency_ms=elapsed_ms,
-            error=None,
-        )
+        return self.parse_response_bytes(raw_out, elapsed_ms)

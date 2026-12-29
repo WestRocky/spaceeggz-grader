@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind authoritative GitHub Actions metadata and validate verdict against v2 JSON Schema."""
+"""Bind authoritative GitHub Actions metadata and validate verdict against v2.x JSON Schema."""
 
 from __future__ import annotations
 
@@ -11,15 +11,26 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "verdict.v2.schema.json"
+SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "schemas"
+DEFAULT_SCHEMA_PATH = SCHEMAS_DIR / "verdict.v2.schema.json"
+V21_SCHEMA_PATH = SCHEMAS_DIR / "verdict.v2.1.schema.json"
 
 
 class VerdictValidationError(ValueError):
-    """Raised when finalized verdict violates schemas/verdict.v2.schema.json."""
+    """Raised when finalized verdict violates its verdict schema."""
 
 
-def validate_verdict_schema(verdict: dict[str, Any], schema_path: Path = DEFAULT_SCHEMA_PATH) -> None:
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+def resolve_schema_path(verdict: dict[str, Any], schema_path: Path | None = None) -> Path:
+    if schema_path is not None:
+        return schema_path
+    if verdict.get("schema_version") == "2.1.0":
+        return V21_SCHEMA_PATH
+    return DEFAULT_SCHEMA_PATH
+
+
+def validate_verdict_schema(verdict: dict[str, Any], schema_path: Path | None = None) -> None:
+    target_path = resolve_schema_path(verdict, schema_path)
+    schema = json.loads(target_path.read_text(encoding="utf-8"))
     validator = Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(verdict), key=lambda e: list(e.path))
     if errors:
@@ -35,7 +46,7 @@ def finalize_verdict(
     grader_ref: str,
     grader_sha: str,
     github_run_id: str,
-    schema_path: Path = DEFAULT_SCHEMA_PATH,
+    schema_path: Path | None = None,
 ) -> dict[str, Any]:
     raw = json.loads(raw_verdict_path.read_text(encoding="utf-8"))
     finalized = dict(raw)
@@ -71,7 +82,7 @@ def main() -> int:
         return 1
     print(
         f"Finalized and schema-validated verdict for dispatch_id={finalized['dispatch_id']} "
-        f"run_id={finalized['github_run_id']}"
+        f"run_id={finalized['github_run_id']} schema={finalized['schema_version']}"
     )
     return 0
 
